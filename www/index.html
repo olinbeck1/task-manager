@@ -139,7 +139,7 @@ button { cursor: pointer; }
 .btn.block { width: 100%; }
 .field { display: grid; gap: 6px; margin-bottom: 14px; }
 .field label, .field .lbl { font-size: 13px; font-weight: 600; color: var(--muted); }
-input[type=text], input[type=date], select, textarea {
+input[type=text], input[type=date], input[type=number], select, textarea {
   width: 100%; min-height: 48px; padding: 10px 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; font-size: 16px; color: var(--text);
 }
 textarea { min-height: 84px; resize: vertical; }
@@ -381,7 +381,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
     var color = goalColor(g);
     return '<div class="task' + (t.done ? " done" : "") + '" style="--gc:' + color + '">' +
       '<button class="check" role="checkbox" aria-checked="' + !!t.done + '" aria-label="Выполнено: ' + esc(t.title) + '" data-action="toggle" data-g="' + g.id + '" data-t="' + t.id + '">' + CHECK + '</button>' +
-      '<div class="txt"><span class="title">' + esc(t.title) + '</span>' + (showGoal ? '<small style="color:' + color + '">' + esc(g.title) + '</small>' : '') + '</div>' +
+      '<div class="txt"><span class="title">' + esc(t.title) + '</span>' + (showGoal ? '<small style="color:' + color + '">' + esc(g.title) + (t.rid ? ' · повтор' : '') + '</small>' : (t.rid ? '<small>Повторяющаяся</small>' : '')) + '</div>' +
       (t.done ? "" : '<button class="icon-btn" aria-label="Перенести задачу" data-action="resched" data-g="' + g.id + '" data-t="' + t.id + '">' + CAL + '</button>') +
       '<button class="icon-btn" aria-label="Удалить задачу" data-action="del-task" data-g="' + g.id + '" data-t="' + t.id + '">' + TRASH + '</button></div>';
   }
@@ -596,6 +596,125 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
     toast(moved > 1 ? "Сдвинуто задач: " + moved : "Задача перенесена на " + longDate(nd));
   }
 
+  /* ---------- recurring tasks inside a goal ---------- */
+  var MAXOCC = 366;
+  function occurrences(r) {
+    var out = [], d = r.from, i = 0;
+    if (!r.from || !r.to || r.to < r.from) return out;
+    while (d <= r.to && i < 1100) {
+      var hit = r.kind === "daily" ||
+        (r.kind === "every_n" && r.n > 0 && diffDays(d, r.from) % r.n === 0) ||
+        (r.kind === "weekdays" && (r.days || []).indexOf(wdIndex(d)) >= 0);
+      if (hit) out.push(d);
+      d = addDays(d, 1); i++;
+    }
+    return out;
+  }
+  function seriesText(r) {
+    if (r.kind === "daily") return "Каждый день";
+    if (r.kind === "every_n") return "Каждые " + r.n + " " + plural(r.n, ["день", "дня", "дней"]);
+    return (r.days || []).slice().sort().map(function (i) { return WD[i]; }).join(", ");
+  }
+  function seriesBlock(g) {
+    var list = g.series || [];
+    if (!list.length) return "";
+    return '<div class="section-title">Повторяющиеся задачи</div><div class="tasks">' + list.map(function (r) {
+      var total = 0, done = 0;
+      g.tasks.forEach(function (t) { if (t.rid === r.id) { total++; if (t.done) done++; } });
+      return '<div class="task" style="--gc:' + goalColor(g) + '"><div class="txt"><span class="title">' + esc(r.title) + '</span><small>' +
+        esc(seriesText(r)) + ' · ' + esc(longDate(r.from)) + ' — ' + esc(longDate(r.to)) + ' · выполнено ' + done + ' из ' + total + '</small></div>' +
+        '<button class="icon-btn" aria-label="Изменить повторяющуюся задачу" data-action="edit-series" data-id="' + r.id + '">' + EDIT + '</button></div>';
+    }).join("") + '</div>';
+  }
+  function readRule() {
+    return {
+      title: $("rr-title").value.trim(), kind: $("rr-kind").value, n: Math.round(+$("rr-n").value) || 0,
+      days: pressed("rr-days").sort(), from: $("rr-from").value, to: $("rr-to").value
+    };
+  }
+  function ruleError(r) {
+    if (!r.title) return "Впиши название задачи";
+    if (!r.from || !r.to) return "Выбери даты начала и окончания";
+    if (r.to < r.from) return "Дата окончания раньше даты начала";
+    if (r.kind === "weekdays" && !r.days.length) return "Выбери хотя бы один день недели";
+    if (r.kind === "every_n" && (r.n < 2 || r.n > 60)) return "Интервал должен быть от 2 до 60 дней";
+    var c = occurrences(r).length;
+    if (!c) return "В этом периоде нет подходящих дней";
+    if (c > MAXOCC) return "Слишком много повторений (" + c + "). Максимум " + MAXOCC + ", сократи период";
+    return "";
+  }
+  function updateSeriesPreview() {
+    var el = $("rr-preview"); if (!el) return;
+    var r = readRule(), err = ruleError(r);
+    if (err && !r.title && r.from && r.to && r.to >= r.from) err = ruleError(Object.assign({}, r, { title: "x" }));
+    if (err) { el.textContent = err; el.style.color = "var(--danger)"; return; }
+    var c = occurrences(r).length;
+    el.textContent = "Будет создано: " + c + " " + plural(c, TASKS) + " (" + longDate(r.from) + " — " + longDate(r.to) + ")";
+    el.style.color = "var(--cyan)";
+  }
+  function updateSeriesBlocks() {
+    var k = $("rr-kind").value;
+    $("rr-nbox").hidden = k !== "every_n";
+    $("rr-days").hidden = k !== "weekdays";
+  }
+  function seriesForm(gid, r) {
+    var edit = !!r, kinds = { daily: "Каждый день", every_n: "Через каждые несколько дней", weekdays: "По дням недели" };
+    var days = edit ? (r.days || []) : [0, 2, 4];
+    var ko = Object.keys(kinds).map(function (k) { return '<option value="' + k + '"' + ((edit ? r.kind : "daily") === k ? " selected" : "") + '>' + kinds[k] + '</option>'; }).join("");
+    var wd = WD.map(function (w, i) { return '<button type="button" class="chip-btn" aria-pressed="' + (days.indexOf(i) >= 0) + '" data-action="chip" data-v="' + i + '">' + w + '</button>'; }).join("");
+    var from = edit ? r.from : today(), to = edit ? r.to : addDays(today(), 29);
+    openSheet('<h2>' + (edit ? "Повторяющаяся задача" : "Новая повторяющаяся задача") + '</h2>' +
+      '<form data-form="series" data-g="' + gid + '" data-id="' + (edit ? r.id : "") + '" autocomplete="off">' +
+      '<div class="field"><label for="rr-title">Название задачи</label><input type="text" id="rr-title" maxlength="140" required placeholder="Например, решить 5 задач" value="' + esc(edit ? r.title : "") + '"></div>' +
+      '<div class="field"><label for="rr-kind">Как часто</label><select id="rr-kind">' + ko + '</select></div>' +
+      '<div class="field" id="rr-nbox"><label for="rr-n">Повторять каждые, дней</label><input type="number" id="rr-n" inputmode="numeric" min="2" max="60" value="' + (edit && r.n ? r.n : 2) + '"></div>' +
+      '<div class="field" id="rr-days"><span class="lbl">Дни недели</span><div class="chips">' + wd + '</div></div>' +
+      '<div class="row2"><div class="field"><label for="rr-from">С даты</label><input type="date" id="rr-from" value="' + from + '"></div>' +
+      '<div class="field"><label for="rr-to">По дату</label><input type="date" id="rr-to" value="' + to + '"></div></div>' +
+      '<div class="quick" style="margin:-6px 0 14px"><button type="button" class="chip-btn" data-action="rr-quick" data-n="13">2 недели</button><button type="button" class="chip-btn" data-action="rr-quick" data-n="29">Месяц</button><button type="button" class="chip-btn" data-action="rr-quick" data-n="89">3 месяца</button></div>' +
+      '<p class="hint" id="rr-preview" aria-live="polite"></p>' +
+      (edit ? '<p class="hint">При изменении пересоздаются только невыполненные задачи начиная с сегодняшнего дня. Выполненные и прошлые остаются как есть.</p>' : '') +
+      '<div class="actions"><button type="button" class="btn ghost" data-action="close-sheet">Отмена</button><button type="submit" class="btn">' + (edit ? "Сохранить" : "Создать") + '</button></div>' +
+      (edit ? '<div class="actions" style="margin-top:14px"><button type="button" class="btn danger" data-action="del-series" data-id="' + r.id + '">Удалить серию</button></div>' : '') +
+      '</form>');
+    updateSeriesBlocks(); updateSeriesPreview();
+    setTimeout(function () { var i = $("rr-title"); if (i && !edit) i.focus(); }, 50);
+  }
+  function submitSeries(f) {
+    var g = findGoal(f.dataset.g); if (!g) return;
+    var r = readRule(), err = ruleError(r);
+    if (err) { toast(err); return; }
+    var occ = occurrences(r), td = today();
+    g.series = g.series || [];
+    if (f.dataset.id) {
+      var s = null; g.series.forEach(function (x) { if (x.id === f.dataset.id) s = x; });
+      if (!s) return;
+      g.tasks = g.tasks.filter(function (t) { return !(t.rid === s.id && !t.done && t.date >= td); });
+      Object.assign(s, { title: r.title, kind: r.kind, n: r.n, days: r.days, from: r.from, to: r.to });
+      g.tasks.forEach(function (t) { if (t.rid === s.id) t.title = r.title; });
+      var made = 0;
+      occ.forEach(function (d) {
+        if (d >= td && !g.tasks.some(function (t) { return t.rid === s.id && t.date === d; })) {
+          g.tasks.push({ id: uid(), title: r.title, date: d, done: false, doneDate: null, rid: s.id }); made++;
+        }
+      });
+      toast("Серия обновлена, новых задач: " + made);
+    } else {
+      var ns = { id: uid(), title: r.title, kind: r.kind, n: r.n, days: r.days, from: r.from, to: r.to };
+      g.series.push(ns);
+      occ.forEach(function (d) { g.tasks.push({ id: uid(), title: r.title, date: d, done: false, doneDate: null, rid: ns.id }); });
+      toast("Создано задач: " + occ.length);
+    }
+    persist(); closeSheet(); renderAll();
+  }
+  function deleteSeries(gid, id) {
+    var g = findGoal(gid); if (!g) return;
+    g.tasks = g.tasks.filter(function (t) { return !(t.rid === id && !t.done); });
+    g.tasks.forEach(function (t) { if (t.rid === id) delete t.rid; });
+    g.series = (g.series || []).filter(function (x) { return x.id !== id; });
+    persist(); closeSheet(); renderAll(); toast("Серия удалена");
+  }
+
   /* detail screen */
   function openDetail(id) {
     openId = id;
@@ -606,7 +725,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
       '<form class="addtask" data-form="task" autocomplete="off"><div class="field" style="margin:0"><label for="t-title">Новая задача</label>' +
       '<input type="text" id="t-title" maxlength="140" placeholder="Что нужно сделать" required></div>' +
       '<div class="row2"><input type="date" id="t-date" aria-label="Дата задачи" required><button class="btn" type="submit">Добавить</button></div></form>' +
-      '<div id="d-list"></div></div>';
+      '<button class="btn ghost block" type="button" data-action="new-series" style="margin-top:10px">Повторяющаяся задача</button>' +
+      '<div id="d-series"></div><div id="d-list"></div></div>';
     $("t-date").value = today();
     renderDetailParts();
   }
@@ -634,6 +754,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
     var groups = {};
     g.tasks.forEach(function (t) { (groups[t.date] = groups[t.date] || []).push(t); });
     var td = today(), dates = Object.keys(groups).sort();
+    $("d-series").innerHTML = seriesBlock(g);
     $("d-list").innerHTML = dates.length ? dates.map(function (d) {
       var list = groups[d].slice().sort(function (a, b) { return (a.done ? 1 : 0) - (b.done ? 1 : 0); });
       var over = d < td && list.some(function (t) { return !t.done; });
@@ -714,7 +835,23 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
     else if (a === "restore") restoreBackup(el);
     else if (a === "new-habit") habitForm(null);
     else if (a === "edit-habit") habitForm(findHabit(el.dataset.id));
-    else if (a === "chip") el.setAttribute("aria-pressed", el.getAttribute("aria-pressed") === "true" ? "false" : "true");
+    else if (a === "chip") { el.setAttribute("aria-pressed", el.getAttribute("aria-pressed") === "true" ? "false" : "true"); if ($("rr-preview")) updateSeriesPreview(); }
+    else if (a === "new-series") seriesForm(openId, null);
+    else if (a === "edit-series") {
+      var gs = findGoal(openId), rs = null;
+      if (gs) (gs.series || []).forEach(function (x) { if (x.id === el.dataset.id) rs = x; });
+      if (rs) seriesForm(openId, rs);
+    }
+    else if (a === "rr-quick") { var f0 = $("rr-from").value || today(); $("rr-to").value = addDays(f0, +el.dataset.n); updateSeriesPreview(); }
+    else if (a === "del-series") {
+      var key5 = "s" + el.dataset.id;
+      if (delArmed !== key5) {
+        delArmed = key5; el.textContent = "Точно удалить? Нажми ещё раз";
+        setTimeout(function () { if (delArmed === key5) { delArmed = null; el.textContent = "Удалить серию"; } }, 3500);
+        return;
+      }
+      delArmed = null; deleteSeries(openId, el.dataset.id);
+    }
     else if (a === "toggle-habit" || a === "toggle-day") {
       var hb = findHabit(el.dataset.h); if (!hb) return;
       var dk = a === "toggle-day" ? el.dataset.d : today();
@@ -807,6 +944,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
   document.addEventListener("submit", function (e) {
     var f = e.target.closest("[data-form]"); if (!f) return;
     e.preventDefault();
+    if (f.dataset.form === "series") { submitSeries(f); return; }
     if (f.dataset.form === "daily") {
       var dt = $("d-title").value.trim(); if (!dt) return;
       state.daily.push({ id: uid(), title: dt, date: viewDay, done: false });
@@ -830,7 +968,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--cyan); outline: 
       persist(); renderAll();
     }
   });
-  document.addEventListener("change", function (e) { if (e.target && e.target.id === "h-kind") updateKindBlocks(); });
+  document.addEventListener("change", function (e) {
+    var id = e.target && e.target.id;
+    if (id === "h-kind") updateKindBlocks();
+    if (id === "rr-kind") updateSeriesBlocks();
+    if (id && id.indexOf("rr-") === 0) updateSeriesPreview();
+  });
+  document.addEventListener("input", function (e) { var id = e.target && e.target.id; if (id === "rr-n" || id === "rr-title") updateSeriesPreview(); });
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) return;
     if (lastToday !== today()) { if (viewDay === lastToday) viewDay = today(); lastToday = today(); }
